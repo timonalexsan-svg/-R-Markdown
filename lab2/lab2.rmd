@@ -1,0 +1,421 @@
+---
+title: "Импорт и профилирование данных"
+subtitle: "Лабораторная работа № 2"
+lang: ru
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    self_contained: true
+    math_method: mathml
+    code_folding: hide
+    theme: flatly
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(janitor)
+library(skimr)
+library(visdat)
+library(DataExplorer)
+
+knitr::opts_chunk$set(
+  message = FALSE, warning = TRUE, error = FALSE,
+  dev = "ragg_png", dpi = 112, fig.width = 10, fig.height = 4.6,
+  out.width = "100%", fig.align = "center"
+)
+pct <- function(x) scales::percent(x, accuracy = 0.1, decimal.mark = ",")
+fmt <- function(x) format(x, big.mark = " ", scientific = FALSE, trim = TRUE)
+```
+
+# Данные и цель
+
+Основной набор содержит почасовые показания газовых датчиков, референтные концентрации загрязнителей, температуру и влажность. Изучаю формат файлов, проверяю типы, измеряю полноту и составляю план последующей очистки. Структурные преобразования выполняются в памяти. [Air Quality, UCI Machine Learning Repository, DOI 10.24432/C59K5F](https://doi.org/10.24432/C59K5F)
+
+Для задания по кодировке использую `students.csv` из предоставленного архива. В примерах скрыты ФИО и группы.
+
+# Изучение и импорт файлов
+
+## Параметры AirQualityUCI.csv
+
+```{r raw-inspection}
+air_path <- "data/raw/AirQualityUCI.csv"
+air_preview <- readr::read_lines(air_path, n_max = 5)
+raw_lines <- readr::read_lines(air_path)
+raw_fields <- stringr::str_split(raw_lines, fixed(";"))
+raw_header <- raw_fields[[1]]
+raw_records <- raw_fields[-1]
+is_empty_record <- map_lgl(raw_records, ~ all(trimws(.x) == ""))
+empty_line_numbers <- which(is_empty_record) + 1L
+missing_codes <- c("-200", "-200,0")
+raw_null_tokens <- map_int(missing_codes, function(code) {
+  sum(map_int(raw_records, ~ sum(.x == code)))
+})
+encoding_air <- readr::guess_encoding(air_path)
+ascii_only <- all(as.integer(readr::read_file_raw(air_path)) < 128L)
+cat(paste(air_preview, collapse = "\n"))
+
+tail_preview <- readr::read_lines(air_path, skip = max(empty_line_numbers[1] - 3L, 0L),
+                                 n_max = 5)
+cat(paste(tail_preview, collapse = "\n"))
+encoding_air
+```
+
+```{r raw-parameters}
+knitr::kable(
+  tribble(
+    ~Параметр, ~Значение, ~Подтверждение,
+    "Разделитель полей", "`;`", paste("Число полей в заголовке", length(raw_header)),
+    "Десятичный знак", "Запятая", "Значения 2,6 и 0,7578 в первой строке данных",
+    "Кодировка", encoding_air$encoding[1],
+      paste("guess_encoding(), уверенность", encoding_air$confidence[1],
+            if (ascii_only) "и все байты входят в диапазон ASCII"),
+    "Служебные строки перед заголовком", "0", "Первая строка начинается с Date и Time",
+    "Пропуски", "`-200`, `-200,0` и пустые поля",
+      paste("Точных вхождений", fmt(raw_null_tokens[1]), "и",
+            fmt(raw_null_tokens[2]), "соответственно"),
+    "Записи без значений в конце", fmt(length(empty_line_numbers)),
+      paste("Строки файла", min(empty_line_numbers), "–", max(empty_line_numbers),
+            "содержат только разделители"),
+    "Пустые столбцы справа", fmt(sum(raw_header == "")),
+      "Два пустых заголовка, соответствующие поля пусты во всех записях"
+  ), caption = "Параметры файла"
+)
+```
+
+Записи в конце файла содержат разделители, поэтому чтение с пропуском обычных пустых строк само по себе их не исключает. UCI документирует код `-200`. В самом файле он записан как `-200` и `-200,0`. Для текстового сравнения при импорте нужны обе формы. `NA` также включаю в список допустимых маркеров. [Карточка набора UCI](https://archive.ics.uci.edu/dataset/360/air+quality)
+
+## Импорт основной таблицы
+
+```{r import-air}
+df_raw <- readr::read_delim(
+  air_path,
+  delim = ";",
+  locale = readr::locale(decimal_mark = ",", encoding = "UTF-8"),
+  na = c("", "NA", missing_codes),
+  col_types = readr::cols(
+    Date = readr::col_character(),
+    Time = readr::col_character(),
+    .default = readr::col_double()
+  ),
+  skip = 0L,
+  skip_empty_rows = FALSE,
+  show_col_types = FALSE
+)
+glimpse(df_raw)
+readr::spec(df_raw)
+air_problems <- readr::problems(df_raw)
+air_problems
+```
+
+| Параметр | Что обеспечивает |
+|---|---|
+| `delim = ";"` | Разделяет поля по точке с запятой. Разделение по запятой разорвало бы десятичные числа. |
+| `locale()` | Распознаёт десятичную запятую. ASCII-байты корректно читаются как UTF-8. |
+| `na` | Переводит оба написания маркера и пустые поля в `NA`. При точном сопоставлении одного `-200` недостаточно: `-200,0` может превратиться в обычное число. |
+| `col_types` | Сохраняет дату и время текстом до явного преобразования. Для остальных полей требует числовой тип, поэтому неожиданный текст появится в `problems()`. |
+| `skip`, `skip_empty_rows` | Читает заголовок с первой строки и учитывает пустые записи на этапе проверки структуры. |
+
+`problems()` нашёл `r nrow(air_problems)` ошибок чтения. Он проверяет соответствие формату и типам. Пропуски, лишние пустые поля и расхождения с описанием набора нужно проверять отдельно.
+
+## Вариант с проблемной кодировкой
+
+```{r variant-read}
+variant_path <- "data/raw/students.csv"
+variant_default <- readr::read_csv(variant_path, show_col_types = FALSE)
+variant_detect <- readr::guess_encoding(variant_path)
+variant_detect
+readr::problems(variant_default)
+
+# В предпросмотре скрываем первые два поля, включая их вхождения в слитом столбце.
+mask_pattern <- "^[^;]*;[^;]*;"
+variant_before <- tibble(
+  `Единственный столбец при чтении по умолчанию` =
+    head(variant_default[[1]], 5) |>
+    str_replace(mask_pattern, "[скрыто];[скрыто];") |>
+    str_replace_all("[[:cntrl:]]", "�")
+)
+knitr::kable(variant_before, caption = "До подбора параметров, первые пять записей")
+```
+
+По умолчанию получается таблица `r nrow(variant_default)` × `r ncol(variant_default)`. Разделитель по умолчанию не совпадает с разделителем файла. `guess_encoding()` определяет UTF-8, но буквы уже были искажены до сохранения: последовательности вида `Ð` и `Ñ` соответствуют байтам кириллицы UTF-8, ранее прочитанным как Latin-1. Поэтому сначала восстанавливаю исходные байты в памяти и затем читаю их как UTF-8.
+
+```{r variant-fixed}
+variant_lines <- readr::read_lines(variant_path, locale = locale(encoding = "UTF-8"))
+restored_lines <- iconv(variant_lines, from = "UTF-8", to = "latin1")
+Encoding(restored_lines) <- "UTF-8"
+stopifnot(!anyNA(restored_lines), all(validUTF8(restored_lines)))
+
+students <- readr::read_delim(
+  I(paste(restored_lines, collapse = "\n")),
+  delim = ";",
+  locale = readr::locale(encoding = "UTF-8"),
+  skip = 0L,
+  comment = "",
+  col_types = readr::cols(Баллы = readr::col_integer(),
+                          .default = readr::col_character()),
+  show_col_types = FALSE
+)
+variant_after <- students |>
+  slice_head(n = 5) |>
+  mutate(ФИО = "[скрыто]", Группа = "[скрыто]")
+knitr::kable(variant_after, caption = "После восстановления текста и импорта, первые пять записей")
+readr::problems(students)
+```
+
+После импорта получено `r nrow(students)` строк и `r ncol(students)` столбцов. Баллы прочитаны как целые числа. Первая восстановленная строка содержит заголовок. Перед ней нет служебных записей, а комментариев в этом файле нет, поэтому подходят `skip = 0` и `comment = ""`. Остальные параметры — `delim = ";"` и `locale(encoding = "UTF-8")` после обращения ошибочного перекодирования.
+
+# Имена, пустые записи и типы
+
+```{r tidy}
+df_named <- janitor::clean_names(df_raw)
+df_structured <- janitor::remove_empty(df_named, which = c("rows", "cols"))
+name_map <- tibble(
+  `Имя в CSV` = if_else(raw_header == "", "(пусто)", raw_header),
+  `Имя после clean_names()` = names(df_named),
+  `В таблице для профиля` = case_when(
+    names(df_named) %in% c("date", "time") ~ "timestamp",
+    names(df_named) %in% names(df_structured) ~ names(df_named),
+    TRUE ~ "пустой столбец исключён"
+  )
+)
+knitr::kable(name_map, caption = "Имена до и после преобразования")
+
+df <- df_structured |>
+  mutate(timestamp = lubridate::parse_date_time(
+    paste(date, time), orders = "%d/%m/%Y %H.%M.%S", exact = TRUE,
+    tz = "UTC", quiet = TRUE
+  )) |>
+  select(timestamp, everything(), -date, -time)
+stopifnot(!any(as.matrix(select(df, -timestamp)) == -200, na.rm = TRUE))
+knitr::kable(tibble(
+  Этап = c("После импорта", "После удаления пустых строк и столбцов", "После сборки timestamp"),
+  Строки = c(nrow(df_raw), nrow(df_structured), nrow(df)),
+  Столбцы = c(ncol(df_raw), ncol(df_structured), ncol(df))
+))
+glimpse(df)
+```
+
+Не преобразовались `r sum(is.na(df$timestamp))` меток времени после исключения `r fmt(nrow(df_raw) - nrow(df_structured))` полностью пустых записей. `UTC` использую как фиксированную шкалу представления часов из файла. Часовой пояс наблюдений в полях CSV не указан. Проверка с `Europe/Rome` ниже показывает, почему его нельзя назначить без уточнения у поставщика.
+
+# Профилирование
+
+## Статистики и полнота по столбцам
+
+```{r summary-numbers}
+skim_stats <- skimr::skim(df)
+skim_numbers <- skim_stats |>
+  filter(skim_type == "numeric") |>
+  transmute(
+    Столбец = skim_variable, Пропуски = n_missing,
+    Доля = pct(1 - complete_rate),
+    Минимум = numeric.p0, Q1 = numeric.p25, Медиана = numeric.p50,
+    Q3 = numeric.p75, Максимум = numeric.p100
+  )
+knitr::kable(skim_numbers, digits = 4, caption = "skim() для числовых полей")
+
+time_quantiles <- quantile(as.numeric(df$timestamp), probs = c(0, .25, .5, .75, 1),
+                           na.rm = TRUE, type = 1)
+knitr::kable(tibble(
+  Показатель = names(time_quantiles),
+  `timestamp (UTC)` = format(as.POSIXct(unname(time_quantiles),
+                                       origin = "1970-01-01", tz = "UTC"),
+                            "%Y-%m-%d %H:%M")
+), caption = "Границы и квантили меток времени по наблюдаемым часам")
+
+missing_counts <- map_int(df, ~ sum(is.na(.x)))
+fully_missing_measurements <- rowSums(!is.na(select(df, -timestamp))) == 0
+longest_nmhc_gap <- max(with(rle(is.na(df$nmhc_gt)), c(0, lengths[values])))
+completeness <- tibble(
+  Столбец = names(missing_counts),
+  Пропуски = unname(missing_counts),
+  Доля = pct(Пропуски / nrow(df)),
+  Комментарий = case_when(
+    Столбец == "timestamp" ~ "Метка построена для каждого наблюдения",
+    Столбец == "nmhc_gt" ~ "Высокая доля и длинная последовательность NA",
+    Столбец %in% c("co_gt", "n_ox_gt", "no2_gt") ~ "Проверить покрытие по периодам",
+    TRUE ~ "Совпадающие пропуски в группе датчиков и метеопоказателей"
+  )
+)
+knitr::kable(completeness, caption = "Полнота по столбцам")
+```
+
+`skim()` рассчитывает квантили по имеющимся числовым значениям, поэтому минимум больше `-200` во всех столбцах. Доля пропусков показывает, насколько эти статистики представляют весь период. Для `nmhc_gt` отсутствуют `r pct(missing_counts["nmhc_gt"] / nrow(df))` значений и есть непрерывная последовательность из `r fmt(longest_nmhc_gap)` часов без значения.
+
+## Типы, пропуски и допустимые диапазоны
+
+```{r map-types}
+visdat::vis_dat(df, warn_large_data = FALSE) +
+  labs(title = "Типы столбцов по всему набору", x = "Столбцы", y = "Номер наблюдения")
+```
+
+На карте типов `timestamp` выделяется как дата-время. Остальные столбцы числовые. Участки `NA` внутри числовых столбцов обозначают отсутствие измерений при сохранённом типе.
+
+```{r map-missing}
+visdat::vis_miss(df, warn_large_data = FALSE) +
+  labs(title = "Распределение пропусков по наблюдениям",
+       x = "Столбцы", y = "Номер наблюдения")
+```
+
+У `nmhc_gt` заметен длительный блок пропусков. Горизонтальные полосы в нескольких столбцах указывают, что отдельные измерения отсутствуют одновременно. Есть `r sum(fully_missing_measurements)` часов без единого числового измерения. Эти записи сохраняют место на временной шкале.
+
+```{r map-expected}
+nonnegative <- select(df, -timestamp, -t)
+visdat::vis_expect(nonnegative, ~ .x >= 0, show_perc = FALSE) +
+  scale_fill_manual(
+    name = "Результат",
+    values = c("TRUE" = "#24705C", "FALSE" = "#C0473C"),
+    limits = c("TRUE", "FALSE", NA_character_),
+    labels = c("Условие выполнено", "Условие нарушено", "Пропуск"),
+    na.value = "#E1E7E4"
+  ) +
+  labs(title = "Проверка неотрицательности концентраций, сигналов и влажности",
+       x = "Столбцы", y = "Номер наблюдения")
+
+range_checks <- tribble(
+  ~Столбцы, ~Проверка, ~Нарушения, ~Комментарий,
+  "Концентрации, сигналы, RH, AH", "Значение ≥ 0",
+    sum(as.matrix(nonnegative) < 0, na.rm = TRUE), "Проверяются имеющиеся значения",
+  "rh", "Влажность от 0 до 100%",
+    sum(df$rh < 0 | df$rh > 100, na.rm = TRUE), "Физический диапазон относительной влажности",
+  "t", "Отдельно просмотр крайних значений",
+    sum(df$t < 0, na.rm = TRUE), "Число отрицательных температур, допустимых в градусах Цельсия"
+)
+knitr::kable(range_checks, caption = "Проверки диапазонов")
+```
+
+Карта `vis_expect()` не выявила отрицательных значений там, где их запрещает выбранное условие. Проверка RH также не выявила выхода за диапазон. Для последующей сверки с погодой и режимом работы станции отмечаю крайние значения в `t` (`r min(df$t, na.rm = TRUE)` … `r max(df$t, na.rm = TRUE)` °C), `n_ox_gt` (максимум `r max(df$n_ox_gt, na.rm = TRUE)` ppb) и `c6h6_gt` (максимум `r max(df$c6h6_gt, na.rm = TRUE)` мкг/м³). Это кандидаты на проверку, а не подтверждённые ошибки. [Описание переменных UCI](https://archive.ics.uci.edu/dataset/360/air+quality)
+
+## Дубликаты, категории и временная согласованность
+
+```{r keys-and-categories}
+full_duplicates <- janitor::get_dupes(df)
+time_duplicates <- janitor::get_dupes(df, timestamp)
+sampling_hours <- diff(as.numeric(df$timestamp)) / 3600
+rome_timestamp <- lubridate::force_tz(df$timestamp, tzone = "Europe/Rome",
+                                     roll_dst = c("NA", "NA"))
+rome_transition_count <- sum(is.na(rome_timestamp) & !is.na(df$timestamp))
+rome_transition_time <- format(df$timestamp[is.na(rome_timestamp) & !is.na(df$timestamp)],
+                               "%Y-%m-%d %H:%M")
+knitr::kable(tibble(
+  Проверка = c("Строки, входящие в полные дубликаты",
+               "Строки, входящие в дубликаты метки времени",
+               "Соседние интервалы, отличные от одного часа",
+               "Часы без измерений",
+               "Метки без однозначной локализации в Europe/Rome"),
+  Число = c(nrow(full_duplicates), nrow(time_duplicates),
+            sum(sampling_hours != 1, na.rm = TRUE),
+            sum(fully_missing_measurements), rome_transition_count)
+), caption = "Повторы и часовые интервалы")
+
+monthly <- df |> count(Месяц = format(timestamp, "%Y-%m"), name = "Наблюдения")
+knitr::kable(monthly, caption = "Частоты по месяцам, построенным из timestamp")
+
+grades <- students |> count(Оценка, sort = TRUE, name = "Записи")
+knitr::kable(grades, caption = "Частоты оценок в students.csv")
+```
+
+В основном наборе нет исходных категориальных полей после сборки времени. Частоты по месяцам позволяют сверить охват периода. Первый и последний месяцы содержат только часть месяца. В `students.csv` частоты показывают, какие категории оценок стали доступны после восстановления кодировки.
+
+В фиксированной шкале интервалы регулярные, полных дубликатов строк и дубликатов ключа времени нет. При пробной локализации как `Europe/Rome` выявлены `r rome_transition_count` неоднозначные или несуществующие метки: `r paste(rome_transition_time, collapse = ", ")`. Часы нельзя уверенно пересчитать в физическое время до проверки соглашения источника.
+
+## Автоматический профиль DataExplorer
+
+```{r dataexplorer-plot}
+DataExplorer::plot_missing(
+  df, missing_only = TRUE, ggtheme = theme_minimal(base_size = 12),
+  title = "Доля пропусков по числовым полям"
+)
+```
+
+Диаграмма DataExplorer сравнивает доли по полям. Она подтверждает, что `nmhc_gt` имеет наименьшее покрытие среди переменных. В [отдельном профиле DataExplorer](profile.html) также приведены распределения измерений. Для сравнения полей использую их распределения в собственных единицах.
+
+```{r generate-profile}
+callr::r(
+  function(data, destination) {
+    DataExplorer::create_report(
+      data,
+      output_format = rmarkdown::html_document(
+        toc = TRUE, self_contained = TRUE, math_method = "mathml", theme = "flatly"
+      ),
+      output_file = "profile.html",
+      output_dir = destination,
+      plotly = FALSE,
+      config = list(
+        introduce = list(),
+        plot_intro = list(),
+        plot_missing = list(),
+        plot_histogram = list()
+      ),
+      report_title = "UCI Air Quality — автоматический профиль",
+      quiet = TRUE
+    )
+    invisible(NULL)
+  },
+  args = list(data = df, destination = normalizePath(".", winslash = "/"))
+)
+```
+
+# Чек-лист и план очистки
+
+```{r issue-register}
+first_hour <- format(min(df$timestamp), "%Y-%m-%d %H:%M")
+last_hour <- format(max(df$timestamp), "%Y-%m-%d %H:%M")
+
+issues <- tribble(
+  ~Где, ~Проблема, ~Подтверждение, ~Измерение, ~Решение,
+  "AirQualityUCI.csv, числовые поля", "Десятичная запятая требует настройки импорта",
+    "Пример 2,6 в строке 2 файла", "Валидность",
+    "Проверять локаль и числовые типы при каждой загрузке",
+  "AirQualityUCI.csv, Date и Time", "Неканонический формат времени с точками",
+    "Пример 10/03/2004 и 18.00.00", "Валидность",
+    "Применять явный шаблон разбора и отдельно считать ошибки",
+  "AirQualityUCI.csv, конец файла", "Пустые записи имитируют наблюдения",
+    paste("Строки", min(empty_line_numbers), "–", max(empty_line_numbers)), "Структура",
+    "Исключать записи без значений и учитывать число исключений",
+  "AirQualityUCI.csv, поля 16 и 17", "Пустые столбцы без названий",
+    "Ни одного значения в обоих столбцах", "Структура",
+    "Исключать пустые столбцы на этапе подготовки структуры",
+  "AirQualityUCI.csv, названия полей", "Точки, скобки и разный регистр в исходных именах",
+    "Например, PT08.S1(CO) и Time", "Структура",
+    "Применять единый стиль и хранить словарь исходных названий",
+  "AirQualityUCI.csv, измерения", "Пропуск закодирован числом -200 в двух написаниях",
+    paste(fmt(sum(raw_null_tokens)), "вхождений в CSV, в том числе",
+          fmt(raw_null_tokens[2]), "в десятичной записи"), "Полнота",
+    "Учитывать оба написания при импорте и проверять отсутствие числа -200",
+  "AirQualityUCI.csv, nmhc_gt", "Крайне низкая и неравномерная полнота",
+    paste(pct(missing_counts["nmhc_gt"] / nrow(df)), "NA,",
+          fmt(longest_nmhc_gap), "часов в самом длинном блоке"), "Полнота",
+    "Проверить распределение по периодам и решить, годится ли признак для модели",
+  "AirQualityUCI.csv, все числовые поля", "Есть часы без измерений",
+    paste(sum(fully_missing_measurements), "записей со всеми измерениями NA"), "Полнота",
+    "Сохранить временную шкалу и проверить журнал остановок станции",
+  "AirQualityUCI.csv и карточка UCI", "Число наблюдений и границы периода расходятся",
+    paste("CSV:", fmt(nrow(df)), "записей,", first_hour, "–", last_hour,
+          ". В карточке 9 358 записей, март 2004 – февраль 2005."), "Согласованность",
+    "Сверить редакцию выгрузки и уточнить период у поставщика",
+  "AirQualityUCI.csv, timestamp", "Исходный часовой пояс неизвестен",
+    paste(rome_transition_count, "проблемных часов при локализации в Europe/Rome"), "Согласованность",
+    "Уточнить соглашение о часах и правила перехода на летнее время",
+  "students.csv, заголовок и текст", "Кириллица искажена внутри файла UTF-8",
+    "Latin-1 → байты → UTF-8 возвращает читаемые строки", "Валидность",
+    "Восстановить кодировку в конвейере импорта и проверять заголовок"
+)
+knitr::kable(
+  mutate(issues, `№` = row_number(), .before = 1),
+  caption = "Найденные проблемы и предлагаемые решения"
+)
+```
+
+**Вывод.** Скрытый код `-200` особенно опасен для статистик, поскольку без его обработки пропуски превращаются в числовые выбросы. У `nmhc_gt` длительные блоки пропусков, поэтому статистики по имеющимся данным могут представлять лишь часть периода. Расхождение с паспортом набора и неопределённый часовой пояс надо проверить перед объединением с другими временными рядами. Для файла студентов решающее значение имеет восстановление текста до разбора полей.
+
+# Контрольные вопросы
+
+1. **Какие измерения проверялись?** Структуру проверял по строкам и полям CSV, полноту — через `skim()`, `vis_miss()` и DataExplorer, валидность — через `problems()`, `vis_dat()` и `vis_expect()`. Для согласованности сопоставил время, интервалы и карточку UCI. Уникальность проверил через `get_dupes()`.
+2. **Почему readr может ошибиться с типом?** Автовыбор использует ограниченную выборку и настройки локали. Например, поздняя строка может содержать текст, которого не было среди выбранных записей, а десятичная запятая зависит от локали. Критичные типы задаю через `col_types`, после чтения смотрю `spec()` и `problems()`.
+3. **Чем опасен `-200`?** Он проходит как число и смещает средние, квантили и корреляции. Столбец также кажется полнее, чем есть на самом деле.
+4. **Почему `get_dupes()` не удаляет строки?** Функция показывает кандидатов и частоты по выбранному ключу. Одинаковым строкам может соответствовать несколько самостоятельных наблюдений. Правило объединения определяется смыслом ключа и источником.
+5. **Чем структура tidy отличается от качества значений?** Структура описывает расположение наблюдений и переменных. Например, два пустых столбца портят структуру, а выход относительной влажности за 100% был бы дефектом отдельного значения даже в аккуратно устроенной таблице.
+
+Для пересборки нужны файлы `AirQualityUCI.csv` и `students.csv` в `data/raw/` и пакеты из первого блока. В новой R-сессии отчёт собирается командой `rmarkdown::render("lab2.rmd", encoding = "UTF-8")`. Оба HTML-файла содержат свои графики и ресурсы. [Репозиторий проекта](https://github.com/timonalexsan-svg/-R-Markdown)
